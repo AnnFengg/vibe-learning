@@ -506,50 +506,125 @@ function runAgent(opts) {
   return run;
 }
 function startAgent({ prompt, cwd, tools, onDelta = () => {}, onStatus = () => {} }) {
-  const env = { ...process.env };
-  for (const k of SESSION_ENV) delete env[k];
-  const t = CLAUDE_TOOLS[tools];
-  const wide = t && settings().readAnywhere === true;
-  const access = !t ? [] : ['--allowedTools', wide ? READ_ANYWHERE + ',' + t[1] : t[1], ...sourceDirs(cwd).flatMap((d) => ['--add-dir', d]), '--permission-mode', 'dontAsk'];
-  const child = spawn('claude', [
-    '-p', '--safe-mode', '--tools', t ? t[0] : '', ...access,
-    '--strict-mcp-config', '--no-session-persistence',
-    '--model', CLAUDE_MODEL, '--effort', CLAUDE_EFFORT, '--system-prompt', SYSTEM + (t && !wide ? NARROW : ''),
-    '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
-  ], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-  let text = '';
-  let stderr = '';
-  let settle;
-  const done = new Promise((r) => { settle = r; });
+  const canRead = tools === 'learn' || tools === 'research';
+  const wide = canRead && settings().readAnywhere === true;
+  const root = fs.realpathSync(cwd);
+  const roots = canRead ? [root, ...sourceDirs(cwd).map((p) => fs.realpathSync(p))] : [];
+  const inside = (dir, file) => {
+    const rel = path.relative(dir, file);
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  };
+  const filesystem = new Map([[wide ? ':root' : ':minimal', 'read']]);
+  for (const dir of roots) filesystem.set(dir, 'read');
+  if (tools === 'learn') filesystem.set(path.join(root, 'files'), 'write');
+  const rules = [...filesystem].map(([dir, mode]) => JSON.stringify(dir) + '=' + JSON.stringify(mode));
+  const child = spawn('codex', ['app-server', '-c', 'mcp_servers={}',
+    '-c', 'permissions.learning.filesystem={' + rules.join(',') + '}', '-c', 'default_permissions="learning"',
+    ...['shell_tool', 'unified_exec', 'plugins', 'apps', 'computer_use', 'hooks', 'multi_agent', 'multi_agent_v2'].flatMap((f) => ['--disable', f]),
+  ], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let text = '', model = '', stderr = '', messageId = null;
   let over = false;
-  const finish = (o) => { if (!over) { over = true; settle(o); } };
-  child.on('error', (e) => finish({ error: e.code === 'ENOENT' ? 'no_cli' : 'upstream_error', message: e.message, text }));
-  child.stdin.on('error', () => {});
-  child.stdin.end(prompt);
-  child.stderr.on('data', (b) => { stderr = (stderr + b).slice(-4000); });
-  readline.createInterface({ input: child.stdout }).on('line', (line) => {
-    let o;
-    try { o = JSON.parse(line); } catch { return; }
-    if (o.type === 'stream_event' && o.event?.type === 'content_block_delta' && o.event.delta?.type === 'text_delta') {
-      text += o.event.delta.text;
-      if (!over) onDelta(o.event.delta.text);
-    } else if (o.type === 'assistant' && Array.isArray(o.message?.content)) {
-      for (const c of o.message.content) {
-        if (c?.type !== 'tool_use') continue;
-        text = '';
-        if (!over) onStatus(toolStatus(c.name, c.input));
-      }
-    } else if (o.type === 'result') {
-      if (o.is_error || o.subtype !== 'success') finish({ error: errorCode(o.result ?? o.subtype), message: String(o.result ?? o.subtype ?? '').slice(0, 400), text });
-      else finish({ text: typeof o.result === 'string' && o.result ? o.result : text, model: CLAUDE_MODEL });
-    }
-  });
-  child.on('close', () => {
+  let settle;
+  const done = new Promise((resolve) => { settle = resolve; });
+  function finish(result) {
     if (over) return;
-    if (stderr.trim()) console.error(new Date().toISOString(), 'claude -p：', stderr.trim().slice(-800));
-    finish(text ? { text, model: CLAUDE_MODEL } : { error: errorCode(stderr), message: stderr.trim().slice(-400), text });
+    over = true;
+    settle(result);
+    child.stdin.end();
+    child.kill();
+  }
+  function fail(message) {
+    const detail = String(message || 'Codex 提前退出').slice(-800);
+    finish({ error: errorCode(detail), message: detail, text });
+  }
+  const send = (msg) => child.stdin.write(JSON.stringify(msg) + '\n');
+  const request = (id, method, params) => send({ id, method, params });
+  const dynamicTools = [];
+  function addTool(name, description, fields) {
+    dynamicTools.push({ type: 'function', name, description, inputSchema: {
+      type: 'object', properties: Object.fromEntries(fields.map((k) => [k, { type: 'string' }])),
+      required: fields, additionalProperties: false,
+    } });
+  }
+  if (canRead) addTool('read_material', '读取 UTF-8 文本文件，或列出目录内容。相对路径从项目目录算起。', ['path']);
+  if (tools === 'learn') addTool('save_material', '保存文本到项目 files/ 中，以项目为起点给出路径。', ['path', 'content']);
+  async function material({ tool, arguments: args }) {
+    if (!dynamicTools.some((t) => t.name === tool)) throw Error('没有这个工具');
+    const target = path.resolve(root, args.path);
+    if (tool === 'read_material') {
+      const file = await fs.promises.realpath(target);
+      if (!wide && !roots.some((r) => inside(r, file))) throw Error('资料超出读取范围');
+      const stat = await fs.promises.stat(file);
+      if (stat.isDirectory()) return (await fs.promises.readdir(file)).join('\n');
+      if (!stat.isFile() || stat.size > MAX_BODY) throw Error('只能读取 1 MiB 以内的文本文件');
+      return fs.promises.readFile(file, 'utf8');
+    }
+    const dir = path.join(root, 'files');
+    if (!inside(dir, target) || target === dir || await fs.promises.realpath(dir) !== dir) throw Error('只能写入项目 files/ 目录');
+    // 逐层检查已有目录。临时文件加重命名，避免跟随目标文件上的链接。
+    let parent = dir;
+    for (const part of path.relative(dir, path.dirname(target)).split(path.sep).filter(Boolean)) {
+      parent = path.join(parent, part);
+      try { await fs.promises.mkdir(parent); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      if (await fs.promises.realpath(parent) !== parent) throw Error('不能写入链接目录');
+    }
+    const tmp = await fs.promises.mkdtemp(path.join(parent, '.vl-'));
+    try {
+      await fs.promises.writeFile(path.join(tmp, 'new'), args.content, 'utf8');
+      await fs.promises.rename(path.join(tmp, 'new'), target);
+    } finally { await fs.promises.rm(tmp, { recursive: true, force: true }); }
+    return '已保存';
+  }
+  child.on('error', (e) => finish({ error: e.code === 'ENOENT' ? 'no_cli' : 'upstream_error', message: e.message, text }));
+  child.stdin.on('error', (e) => { if (!over) fail(e.message); });
+  child.stderr.setEncoding('utf8').on('data', (s) => { stderr = (stderr + s).slice(-4000); });
+  child.on('close', () => { if (!over) fail(stderr); });
+  readline.createInterface({ input: child.stdout }).on('line', async (line) => {
+    if (over) return;
+    try {
+      const { id, method, params: p, result, error } = JSON.parse(line);
+      if (error && id != null) return fail(error.message);
+      if (id === 1 && !method) {
+        send({ method: 'initialized' });
+        request(2, 'thread/start', { cwd, ephemeral: true, approvalPolicy: 'never',
+          environments: [], permissions: 'learning', baseInstructions: SYSTEM,
+          developerInstructions: tools === 'learn' ? '读取项目资料用 read_material，保存文件用 save_material。' : undefined,
+          config: { web_search: canRead ? 'live' : 'disabled', project_doc_max_bytes: 0 },
+          dynamicTools,
+        });
+      } else if (id === 2 && !method) {
+        model = result.model;
+        request(3, 'turn/start', { threadId: result.thread.id, effort: 'high',
+          input: [{ type: 'text', text: prompt, text_elements: [] }] });
+      } else if (method === 'item/tool/call') {
+        let output, success = true;
+        text = '';
+        onStatus(toolStatus(p.tool === 'save_material' ? 'Write' : 'Read', { file_path: p.arguments?.path }));
+        try { output = await material(p); } catch (e) { success = false; output = e.message; }
+        if (!over) send({ id, result: { success, contentItems: [{ type: 'inputText', text: output }] } });
+      } else if (method && id != null) {
+        send({ id, error: { code: -32601, message: '不支持这个请求' } });
+      } else if (method === 'item/started' && p.item.type === 'webSearch') {
+        text = '';
+        onStatus(toolStatus('WebSearch', { query: p.item.query }));
+      } else if (method === 'item/started' && p.item.type === 'agentMessage') {
+        if (text) onStatus('在整理回答');
+        text = '';
+        messageId = p.item.id;
+      } else if (method === 'item/agentMessage/delta' && p.itemId === messageId) {
+        text += p.delta;
+        onDelta(p.delta);
+      } else if (method === 'item/completed' && p.item.type === 'agentMessage') {
+        if (p.item.text.startsWith(text) && p.item.text.length > text.length) onDelta(p.item.text.slice(text.length));
+        text = p.item.text;
+      } else if (method === 'turn/completed') {
+        if (p.turn.status === 'completed' && text) finish({ text, model });
+        else fail(p.turn.error?.message || p.turn.status);
+      }
+    } catch (e) { fail(e.message); }
   });
-  return { done, kill: () => { if (!over) { finish({ error: 'cancelled', text }); child.kill('SIGTERM'); } } };
+  request(1, 'initialize', { clientInfo: { name: 'vibe-learning', version: '1' }, capabilities: { experimentalApi: true } });
+  return { done, kill: () => finish({ error: 'cancelled', text }) };
 }
 
 function toolStatus(name, input) {
